@@ -1,0 +1,331 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rebuild in 3D</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+<script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.4.0/dist/model-viewer.min.js"></script>
+
+<style>
+  :root{
+    --ink:#0E151E; --panel:#161F2B; --line:#26323F;
+    --chalk:#E9E5DB; --muted:#7D8C9C;
+    --near:#E8A33D; --far:#4FB8C9; --bad:#E2645C;
+    --radius:3px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:var(--ink);color:var(--chalk);font-family:"IBM Plex Sans",system-ui,sans-serif;font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1080px;margin:0 auto;padding:40px 24px 80px}
+  @media(max-width:600px){.wrap{padding:28px 16px 64px}}
+  a{color:var(--far)}
+  .eyebrow{font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);display:flex;align-items:center;gap:10px}
+  .eyebrow::after{content:"";flex:1;height:1px;background:var(--line)}
+  h1{font-family:"Space Grotesk",sans-serif;font-weight:700;font-size:clamp(32px,5.5vw,52px);line-height:1.04;letter-spacing:-.02em;margin:18px 0 0}
+  h1 em{font-style:normal;color:var(--near)}
+  .thesis{max-width:62ch;color:var(--muted);margin:14px 0 0}
+
+  button,.btn{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--chalk);background:transparent;border:1px solid var(--line);border-radius:var(--radius);padding:10px 16px;cursor:pointer;text-decoration:none;display:inline-block;transition:border-color .15s,background .15s}
+  button:hover,.btn:hover{border-color:var(--chalk)}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--near);outline-offset:2px}
+  button.primary{background:var(--near);border-color:var(--near);color:#171008;font-weight:500}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+
+  .step{margin-top:28px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
+  .step > header{display:flex;gap:14px;align-items:baseline;padding:14px 16px;border-bottom:1px solid var(--line)}
+  .step > header .n{font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--near);letter-spacing:.14em}
+  .step > header h2{font-family:"Space Grotesk",sans-serif;font-size:19px;margin:0;font-weight:500}
+  .step > header .cost{margin-left:auto;font-family:"IBM Plex Mono",monospace;font-size:11px;color:var(--muted)}
+  .step .body{padding:16px}
+  .step.locked{opacity:.5}
+  .hint{color:var(--muted);font-size:13px;margin:0 0 12px}
+
+  label.f{display:block;font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
+  input[type=text],input[type=password],select,textarea{width:100%;font:inherit;font-size:14px;color:var(--chalk);background:var(--ink);border:1px solid var(--line);border-radius:var(--radius);padding:9px 10px}
+  textarea{min-height:64px;resize:vertical}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.grid2{grid-template-columns:1fr}}
+
+  .imgs{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-top:14px}
+  figure{margin:0;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:var(--ink)}
+  figure canvas,figure img{display:block;width:100%;height:auto;aspect-ratio:1/1;object-fit:contain}
+  figcaption{font-family:"IBM Plex Mono",monospace;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:8px 10px;border-top:1px solid var(--line)}
+
+  .status{margin-top:12px;font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--muted);min-height:1.5em}
+  .status.err{color:var(--bad)}
+  .status.ok{color:var(--far)}
+  .guess{font-family:"Space Grotesk",sans-serif;font-size:24px;margin:4px 0 2px}
+  .alts{color:var(--muted);font-size:13px}
+
+  model-viewer{width:100%;height:min(70vh,560px);background:radial-gradient(circle at 50% 40%,#22303f,#0E151E 70%);border-radius:var(--radius);border:1px solid var(--line);--poster-color:transparent}
+  .warn{border-left:2px solid var(--near);padding:8px 12px;background:#1B2532;color:var(--chalk);font-size:13px;margin:0 0 14px}
+  details summary{cursor:pointer;color:var(--muted);font-size:13px}
+</style>
+
+<div class="wrap">
+  <div class="eyebrow">Magic Eye &middot; experiment</div>
+  <h1>From hidden relief to a <em>whole object</em></h1>
+  <p class="thesis">The decoder only recovers the front face of the hidden shape. This page asks AI to fill in the rest: Claude names the shape, an image model paints a realistic picture of it in the same pose, and an image-to-3D model builds a full, textured object you can spin round. The result is the AI's interpretation of the shape, not something the stereogram actually contains. <a href="./">Back to the decoder</a></p>
+
+  <!-- 1. decode -->
+  <section class="step" id="s1">
+    <header><span class="n">01</span><h2>Decode a stereogram</h2><span class="cost">free, runs here</span></header>
+    <div class="body">
+      <div class="row">
+        <button class="primary" data-src="samples/shark-textured.png">Textured shark</button>
+        <button data-src="samples/shark-random-dot.png">Random-dot shark</button>
+        <button data-src="samples/sphere-cube-triangle.jpg">Sphere, cube, triangle</button>
+        <button id="pick">Choose image&hellip;</button>
+        <input id="file" type="file" accept="image/*" hidden>
+      </div>
+      <div class="status" id="st1">Pick a sample or your own autostereogram.</div>
+      <div class="imgs" id="guides" hidden>
+        <figure><canvas id="cv-relief"></canvas><figcaption>Recovered relief, as clay</figcaption></figure>
+        <figure><canvas id="cv-depth"></canvas><figcaption>Depth guide (white = near)</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- keys -->
+  <section class="step" id="keys">
+    <header><span class="n">KEY</span><h2>API keys</h2><span class="cost">stay in this browser</span></header>
+    <div class="body">
+      <p class="warn">Keys are kept only in this browser's local storage and sent only to the service they belong to. This is fine for a personal experiment on your own machine; don't use it this way on a shared computer, and don't ship it to other people like this.</p>
+      <div class="grid2">
+        <div>
+          <label class="f" for="k-anthropic">Claude API key (optional, for naming)</label>
+          <input id="k-anthropic" type="password" autocomplete="off" placeholder="sk-ant-...">
+        </div>
+        <div>
+          <label class="f" for="k-fal">fal.ai key (needed for painting and 3D)</label>
+          <input id="k-fal" type="password" autocomplete="off" placeholder="key_id:key_secret">
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label class="row" style="gap:6px;font-size:13px;color:var(--muted)"><input type="checkbox" id="k-remember"> Remember on this device</label>
+        <button id="k-forget">Forget keys</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. identify -->
+  <section class="step locked" id="s2">
+    <header><span class="n">02</span><h2>Name the shape</h2><span class="cost">Claude, about $0.01</span></header>
+    <div class="body">
+      <p class="hint">Claude looks at the relief and the depth map and guesses what the artist hid. You can skip this and just type a name.</p>
+      <div class="row"><button id="identify" disabled>Ask Claude</button></div>
+      <div id="guess" hidden><div class="guess" id="g-name"></div><div class="alts" id="g-alts"></div></div>
+      <div class="status" id="st2"></div>
+      <div class="grid2" style="margin-top:12px">
+        <div><label class="f" for="name">Object</label><input id="name" type="text" placeholder="e.g. a great white shark"></div>
+        <div><label class="f" for="detail">Extra detail (optional)</label><input id="detail" type="text" placeholder="e.g. side view, swimming left, mouth closed"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. paint -->
+  <section class="step locked" id="s3">
+    <header><span class="n">03</span><h2>Paint it in the same pose</h2><span class="cost">FLUX depth, about $0.04</span></header>
+    <div class="body">
+      <p class="hint">An image model paints a realistic version that follows the depth guide, so it keeps the silhouette and pose. Image-to-3D models need real colour and texture to work from; the stereogram has none.</p>
+      <details><summary>Edit the prompt</summary><textarea id="prompt" style="margin-top:8px"></textarea></details>
+      <div class="row" style="margin-top:12px"><button id="paint" disabled>Paint</button></div>
+      <div class="status" id="st3"></div>
+      <div class="imgs" id="painted" hidden><figure><img id="img-painted" alt="AI painting of the decoded shape"><figcaption>Painted from the depth guide</figcaption></figure></div>
+    </div>
+  </section>
+
+  <!-- 4. build -->
+  <section class="step locked" id="s4">
+    <header><span class="n">04</span><h2>Build the full 3D object</h2><span class="cost" id="mesh-cost"></span></header>
+    <div class="body">
+      <div class="grid2">
+        <div><label class="f" for="mesher">3D model</label><select id="mesher"></select></div>
+        <div><label class="f" for="from">Build from</label>
+          <select id="from"><option value="painted">The painted image (best)</option><option value="relief">The grey clay relief (no painting)</option></select></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button id="build" class="primary" disabled>Build 3D model</button></div>
+      <div class="status" id="st4"></div>
+      <div id="result" hidden style="margin-top:14px">
+        <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="0.8" exposure="1.05" touch-action="pan-y" alt="AI-generated 3D model of the decoded shape"></model-viewer>
+        <div class="row" style="margin-top:10px"><button id="dl">Download .glb</button><a class="btn" id="open-glb" target="_blank" rel="noopener">Open GLB link</a></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script type="module">
+"use strict";
+import { decodeJob, makeTestStereogram } from "./decoder.js";
+import { guideImages, paintPrompt, IDENTIFY_PROMPT, IDENTIFY_SCHEMA, falRun, MESHERS, PAINTER } from "./rebuild.js";
+
+var $ = function (id) { return document.getElementById(id); };
+var GUIDES = null, PAINTED_URL = null, GLB_URL = null, GLB_NAME = "magic-eye-model.glb";
+
+function status(id, msg, kind) {
+  var el = $(id); el.textContent = msg || ""; el.className = "status" + (kind ? " " + kind : "");
+}
+function unlock() {
+  var have = !!GUIDES, fal = !!$("k-fal").value.trim();
+  ["s2", "s3", "s4"].forEach(function (s) { $(s).classList.toggle("locked", !have); });
+  $("identify").disabled = !have || !$("k-anthropic").value.trim();
+  $("paint").disabled = !have || !fal || !$("name").value.trim();
+  var needPaint = $("from").value === "painted";
+  $("build").disabled = !have || !fal || (needPaint && !PAINTED_URL);
+  $("build").title = needPaint && !PAINTED_URL ? "Paint an image first, or build from the clay relief" : "";
+}
+
+// ---------------------------------------------------------------- keys
+var store = {
+  get: function (k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } },
+  set: function (k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (e) { /* private mode */ } }
+};
+$("k-anthropic").value = store.get("me.k.anthropic");
+$("k-fal").value = store.get("me.k.fal");
+$("k-remember").checked = !!(store.get("me.k.anthropic") || store.get("me.k.fal"));
+function saveKeys() {
+  var keep = $("k-remember").checked;
+  store.set("me.k.anthropic", keep ? $("k-anthropic").value.trim() : "");
+  store.set("me.k.fal", keep ? $("k-fal").value.trim() : "");
+  unlock();
+}
+["k-anthropic", "k-fal"].forEach(function (id) { $(id).addEventListener("input", saveKeys); });
+$("k-remember").onchange = saveKeys;
+$("k-forget").onclick = function () { $("k-anthropic").value = ""; $("k-fal").value = ""; $("k-remember").checked = false; saveKeys(); };
+
+// ---------------------------------------------------------------- 1. decode
+document.querySelectorAll("[data-src]").forEach(function (b) {
+  b.onclick = function () { loadUrl(b.getAttribute("data-src")); };
+});
+$("pick").onclick = function () { $("file").click(); };
+$("file").onchange = function (e) {
+  var f = e.target.files && e.target.files[0]; e.target.value = "";
+  if (f) loadUrl(URL.createObjectURL(f), true);
+};
+
+function loadUrl(url, revoke) {
+  status("st1", "Loading image…");
+  var img = new Image();
+  img.onload = function () {
+    var s = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
+    var w = Math.round(img.naturalWidth * s), h = Math.round(img.naturalHeight * s);
+    var c = document.createElement("canvas"); c.width = w; c.height = h;
+    var g = c.getContext("2d"); g.drawImage(img, 0, 0, w, h);
+    if (revoke) URL.revokeObjectURL(url);
+    decode(g.getImageData(0, 0, w, h).data, w, h);
+  };
+  img.onerror = function () { status("st1", "Couldn't read that image. PNG and JPEG work; HEIC doesn't.", "err"); };
+  img.src = url;
+}
+
+function decode(data, w, h) {
+  status("st1", "Decoding… this takes a few seconds.");
+  PAINTED_URL = null; $("painted").hidden = true; $("result").hidden = true;
+  setTimeout(function () {
+    var r = decodeJob({ data: data, w: w, h: h, autoPeriod: true, passes: 2 });
+    if (!r.depth) { status("st1", "Couldn't find a repeating pattern in that image.", "err"); return; }
+    GUIDES = guideImages(r.polished, r.dw, r.dh, { size: 768 });
+    if (!GUIDES) { status("st1", "Decoded, but couldn't separate an object from the background.", "err"); return; }
+    paint("cv-relief", GUIDES.relief); paint("cv-depth", GUIDES.depth);
+    $("guides").hidden = false;
+    status("st1", "Decoded. Period " + r.period + " px" + (r.confidence != null ? ", confidence " + Math.round(r.confidence * 100) + "%" : "") +
+      ". The object covers " + Math.round(GUIDES.coverage * 100) + "% of the frame.", "ok");
+    unlock();
+  }, 30);
+}
+function paint(id, px) {
+  var c = $(id); c.width = GUIDES.size; c.height = GUIDES.size;
+  c.getContext("2d").putImageData(new ImageData(px, GUIDES.size, GUIDES.size), 0, 0);
+}
+function dataUrl(id) { return $(id).toDataURL("image/png"); }
+
+// ---------------------------------------------------------------- 2. identify
+$("name").addEventListener("input", function () { $("prompt").value = paintPrompt($("name").value, $("detail").value); unlock(); });
+$("detail").addEventListener("input", function () { $("prompt").value = paintPrompt($("name").value, $("detail").value); });
+
+$("identify").onclick = async function () {
+  var btn = this; btn.disabled = true;
+  status("st2", "Asking Claude…");
+  try {
+    var mod = await import("https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.8.0/+esm");
+    var Anthropic = mod.default || mod.Anthropic;
+    var client = new Anthropic({ apiKey: $("k-anthropic").value.trim(), dangerouslyAllowBrowser: true });
+    var b64 = function (id) { return dataUrl(id).split(",")[1]; };
+    var msg = await client.beta.messages.create({
+      model: "claude-opus-5-5",
+      max_tokens: 2000,
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      output_config: { effort: "low", format: { type: "json_schema", schema: IDENTIFY_SCHEMA } },
+      messages: [{ role: "user", content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data: b64("cv-relief") } },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: b64("cv-depth") } },
+        { type: "text", text: IDENTIFY_PROMPT }
+      ] }]
+    });
+    if (msg.stop_reason === "refusal") throw new Error("Claude declined to answer this one. Type a name instead.");
+    var text = msg.content.filter(function (b) { return b.type === "text"; }).map(function (b) { return b.text; }).join("");
+    var g = JSON.parse(text);
+    $("g-name").textContent = g.name + " · " + Math.round((g.confidence || 0) * 100) + "% sure";
+    $("g-alts").textContent = g.alternatives && g.alternatives.length ? "Could also be: " + g.alternatives.join(", ") : "";
+    $("guess").hidden = false;
+    $("name").value = g.name; $("detail").value = g.description || "";
+    $("prompt").value = paintPrompt(g.name, g.description);
+    status("st2", "Edit the name if Claude got it wrong, then paint.", "ok");
+  } catch (e) {
+    var m = e && e.status === 401 ? "Claude rejected the API key." : (e && e.message) || String(e);
+    status("st2", m, "err");
+  } finally { btn.disabled = false; unlock(); }
+};
+
+// ---------------------------------------------------------------- 3. paint
+$("paint").onclick = async function () {
+  var btn = this; btn.disabled = true;
+  if (!$("prompt").value.trim()) $("prompt").value = paintPrompt($("name").value, $("detail").value);
+  try {
+    var out = await falRun(PAINTER.endpoint, PAINTER.input($("prompt").value, dataUrl("cv-depth")), $("k-fal").value.trim(), {
+      onStatus: function (s, x) { status("st3", s === "IN_QUEUE" ? "Waiting in fal.ai's queue" + (x.queue_position != null ? " (position " + x.queue_position + ")" : "") + "…" : "Painting…"); }
+    });
+    PAINTED_URL = PAINTER.image(out);
+    if (!PAINTED_URL) throw new Error("fal.ai finished but returned no image.");
+    $("img-painted").src = PAINTED_URL; $("painted").hidden = false;
+    status("st3", "Painted. If the pose or object is off, change the prompt and paint again.", "ok");
+  } catch (e) { status("st3", e.message || String(e), "err"); }
+  finally { btn.disabled = false; unlock(); }
+};
+
+// ---------------------------------------------------------------- 4. build
+Object.keys(MESHERS).forEach(function (k) {
+  var o = document.createElement("option"); o.value = k; o.textContent = MESHERS[k].label; $("mesher").appendChild(o);
+});
+function showCost() { $("mesh-cost").textContent = MESHERS[$("mesher").value].price; }
+$("mesher").onchange = showCost; $("from").onchange = unlock; showCost();
+
+$("build").onclick = async function () {
+  var btn = this; btn.disabled = true;
+  var m = MESHERS[$("mesher").value], src = $("from").value === "painted" ? PAINTED_URL : dataUrl("cv-relief");
+  var t0 = Date.now(), tick = setInterval(function () { status("st4", "Building with " + m.label + "… " + Math.round((Date.now() - t0) / 1000) + " s (usually under a minute or two)"); }, 1000);
+  try {
+    var out = await falRun(m.endpoint, m.input(src), $("k-fal").value.trim(), { timeoutMs: 15 * 60 * 1000 });
+    GLB_URL = m.glb(out);
+    if (!GLB_URL) throw new Error("fal.ai finished but returned no GLB file.");
+    GLB_NAME = (($("name").value || "magic-eye").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "magic-eye") + ".glb";
+    $("mv").src = GLB_URL; $("open-glb").href = GLB_URL; $("result").hidden = false;
+    status("st4", "Done in " + Math.round((Date.now() - t0) / 1000) + " s. Drag to orbit. The fal.ai link expires, so download it to keep it.", "ok");
+  } catch (e) { status("st4", e.message || String(e), "err"); }
+  finally { clearInterval(tick); btn.disabled = false; unlock(); }
+};
+$("dl").onclick = async function () {
+  try {
+    var blob = await (await fetch(GLB_URL)).blob(), a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = GLB_NAME; a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+  } catch (e) { window.open(GLB_URL, "_blank", "noopener"); }
+};
+
+unlock();
+// For automated checks: decode the built-in test stereogram without a file.
+window.__rebuildTest = function () { var t = makeTestStereogram(); decode(t.data, t.w, t.h); };
+</script>

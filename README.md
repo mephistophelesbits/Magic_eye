@@ -73,6 +73,21 @@ There's a companion project, **Magic Eye AR**, that points a phone camera at a M
 and decodes it live, painting the revealed depth straight onto the video feed. It shares
 this `decoder.js` core, run downscaled in a Web Worker to keep up with the frame rate.
 
+## Experiment: rebuild as a full 3D object
+
+`rebuild.html` (live at `/rebuild.html`) tries to go past the front-facing relief. It decodes a
+stereogram, renders the recovered surface as grey clay plus a depth guide, then:
+
+1. **Claude** looks at both and names the hidden object (optional; you can type a name).
+2. **FLUX depth** (on fal.ai) paints a realistic picture of that object in the same pose,
+   because image-to-3D models need colour and texture and the stereogram has none.
+3. **TRELLIS.2** or **Hunyuan3D 3** (on fal.ai) turns that picture into a full, textured
+   GLB model you can orbit and download.
+
+The result is the AI's interpretation, not something recovered from the picture. It needs
+your own Claude and fal.ai API keys, kept only in your browser. One run costs roughly
+$0.30 to $0.45. The image processing lives in `rebuild.js` and is tested in `test/rebuild.test.js`.
+
 ## Licence
 
 MIT.
