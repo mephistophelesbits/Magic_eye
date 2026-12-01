@@ -166,7 +166,7 @@
 
 <script type="module">
 "use strict";
-import { clamp, boxH, boxV, polish, decodeJob } from "./decoder.js";
+import { clamp, boxH, boxV, polish, decodeJob, ramp, makeTestStereogram } from "./decoder.js";
 
 var SRC=null, DEPTH=null, SHIFT=null, DW=0, DH=0, POL=null, PERIOD=100, MODE="relief", COLORSRC=true, busy=false;
 var $=function(id){return document.getElementById(id);};
@@ -361,13 +361,6 @@ function polishedDepth(){
 }
 
 // ---------------------------------------------------------------- render
-var RAMP = [[79,184,201],[233,229,219],[232,163,61]];
-function ramp(t){
-  var i = t < 0.5 ? 0 : 1, f = t < 0.5 ? t*2 : (t-0.5)*2;
-  var a = RAMP[i], b = RAMP[i+1];
-  return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
-}
-
 // The left sample of every matched pair sits at the same (x,y) the decoder
 // walked from — but the raw pixel there is one random dot of the wallpaper,
 // which is pure noise. The region's *average* over one pattern period is the
@@ -747,79 +740,9 @@ $("save").onclick = function(){
 $("sample").onclick = function(){
   say("Building a test stereogram", "", false, 0.05);
   setTimeout(function(){
-    var w = 780, h = 460;
-
-    // hidden surface: a shark, like the classic poster
-    var t = document.createElement("canvas"); t.width = w; t.height = h;
-    var tc = t.getContext("2d", {willReadFrequently:true});
-    tc.fillStyle = "#000"; tc.fillRect(0,0,w,h);
-    tc.fillStyle = "#fff";
-    tc.beginPath(); tc.ellipse(w*0.44, h*0.54, w*0.26, h*0.14, 0, 0, Math.PI*2); tc.fill();
-    tc.beginPath(); tc.moveTo(w*0.68, h*0.54); tc.lineTo(w*0.84, h*0.34);
-    tc.lineTo(w*0.81, h*0.54); tc.lineTo(w*0.84, h*0.72); tc.closePath(); tc.fill();
-    tc.beginPath(); tc.moveTo(w*0.36, h*0.44); tc.lineTo(w*0.44, h*0.20);
-    tc.lineTo(w*0.52, h*0.46); tc.closePath(); tc.fill();
-    tc.beginPath(); tc.moveTo(w*0.38, h*0.64); tc.lineTo(w*0.31, h*0.82);
-    tc.lineTo(w*0.48, h*0.67); tc.closePath(); tc.fill();
-    var td = tc.getImageData(0,0,w,h).data;
-    var depth = new Float32Array(w*h);
-    for (var i = 0; i < w*h; i++) depth[i] = td[i*4] > 128 ? 0.80 : 0;
-    depth = boxV(boxH(depth, w, h, 6), w, h, 6);   // soften edges into a volume
-    depth = boxV(boxH(depth, w, h, 4), w, h, 4);
-
-    // wallpaper: blue mottled "water", like a printed Magic Eye poster
-    function tex(x, y){
-      var v = Math.sin(x*0.055 + Math.sin(y*0.045)*3.1)
-            + Math.sin((x*0.5 + y)*0.052 + Math.sin(x*0.031)*2.2)
-            + Math.sin(y*0.083 + Math.sin((x - y)*0.021)*2.6);
-      v = clamp(v/6 + 0.5 + (Math.random() - 0.5)*0.55, 0, 1);
-      return [46 + 159*v, 124 + 114*v, 183 + 65*v];
-    }
-
-    var E = 112, mu = 0.30;
-    var out = document.createElement("canvas"); out.width = w; out.height = h;
-    var octx = out.getContext("2d", {willReadFrequently:true});
-    var img = octx.createImageData(w, h), px = img.data;
-    var same = new Int32Array(w);
-
-    for (var y2 = 0; y2 < h; y2++){
-      for (var x3 = 0; x3 < w; x3++) same[x3] = x3;
-      for (var x4 = 0; x4 < w; x4++){
-        var z = depth[y2*w+x4];
-        var sep = Math.round((1 - mu*z) * E / (2 - mu*z));
-        var left = x4 - (sep >> 1), right = left + sep;
-        if (left >= 0 && right < w){
-          var visible = true, tt = 1, zt;
-          do {
-            zt = z + 2*(2 - mu*z)*tt/(mu*E);
-            var aa = x4-tt, bb = x4+tt;
-            visible = (aa < 0 || depth[y2*w+aa] < zt) && (bb >= w || depth[y2*w+bb] < zt);
-            tt++;
-          } while (visible && zt < 1);
-          if (visible){
-            var l = same[left];
-            while (l !== left && l !== right){
-              if (l < right){ left = l; l = same[left]; }
-              else { same[left] = right; left = right; l = same[left]; right = l; }
-            }
-            same[left] = right;
-          }
-        }
-      }
-      for (var x5 = w-1; x5 >= 0; x5--){
-        var o = (y2*w+x5)*4;
-        if (same[x5] === x5){
-          var cc = tex(x5, y2);
-          px[o]=cc[0]; px[o+1]=cc[1]; px[o+2]=cc[2];
-        } else {
-          var sp = (y2*w + same[x5])*4;
-          px[o]=px[sp]; px[o+1]=px[sp+1]; px[o+2]=px[sp+2];
-        }
-        px[o+3] = 255;
-      }
-    }
-    octx.putImageData(img, 0, 0);
-    SRC = { data: octx.getImageData(0,0,w,h).data, w: w, h: h };
+    var t = makeTestStereogram(780, 460);
+    var w = t.w, h = t.h;
+    SRC = { data: t.data, w: w, h: h };
     COLORMAP = null; stopParallax();
     $("srcmeta").textContent = w + " \u00D7 " + h + " \u00B7 generated";
     $("results").classList.add("on");

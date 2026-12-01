@@ -157,7 +157,7 @@ export function decodeDepth(data, w, h, period, onProgress) {
 }
 
 var RAMP = [[79, 184, 201], [233, 229, 219], [232, 163, 61]];
-function ramp(t) {
+export function ramp(t) {
   var i = t < 0.5 ? 0 : 1, f = t < 0.5 ? t * 2 : (t - 0.5) * 2;
   var a = RAMP[i], b = RAMP[i + 1];
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
@@ -214,4 +214,102 @@ export function decodeJob(job, onProgress) {
   report("Done", 1);
   return { period: period, confidence: confidence, depth: res.depth, shift: res.shift,
            dw: res.dw, dh: res.dh, passes: job.passes | 0, polished: polished };
+}
+
+// ---------------------------------------------------------------- test stereogram
+
+// Is (px,py) inside the triangle (ax,ay)-(bx,by)-(cx,cy)? Either winding.
+function inTri(px, py, ax, ay, bx, by, cx, cy) {
+  var d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+  var d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+  var d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+  var neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+
+// Hidden surface for the test image: a shark, like the classic poster.
+// Returns a 0..0.8 depth map with softened edges.
+export function sharkDepth(w, h) {
+  var depth = new Float32Array(w * h);
+  var ex = w * 0.44, ey = h * 0.54, rx = w * 0.26, ry = h * 0.14;
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var px = x + 0.5, py = y + 0.5, ux = (px - ex) / rx, uy = (py - ey) / ry;
+      var hit = ux * ux + uy * uy <= 1 ||
+        // tail (a quad, split into two triangles)
+        inTri(px, py, w * 0.68, h * 0.54, w * 0.84, h * 0.34, w * 0.81, h * 0.54) ||
+        inTri(px, py, w * 0.68, h * 0.54, w * 0.81, h * 0.54, w * 0.84, h * 0.72) ||
+        // dorsal fin
+        inTri(px, py, w * 0.36, h * 0.44, w * 0.44, h * 0.20, w * 0.52, h * 0.46) ||
+        // pectoral fin
+        inTri(px, py, w * 0.38, h * 0.64, w * 0.31, h * 0.82, w * 0.48, h * 0.67);
+      depth[y * w + x] = hit ? 0.80 : 0;
+    }
+  }
+  depth = boxV(boxH(depth, w, h, 6), w, h, 6);   // soften edges into a volume
+  return boxV(boxH(depth, w, h, 4), w, h, 4);
+}
+
+// Render an autostereogram of `depth` (0..1, nearer = larger) using the
+// Thimbleby, Inglis & Witten (1994) constraint algorithm over a blue mottled
+// "water" wallpaper. `rand` supplies the texture noise; pass a seeded one for
+// a reproducible image. Returns RGBA pixels.
+export function renderStereogram(depth, w, h, rand) {
+  rand = rand || Math.random;
+  function tex(x, y) {
+    var v = Math.sin(x * 0.055 + Math.sin(y * 0.045) * 3.1)
+          + Math.sin((x * 0.5 + y) * 0.052 + Math.sin(x * 0.031) * 2.2)
+          + Math.sin(y * 0.083 + Math.sin((x - y) * 0.021) * 2.6);
+    v = clamp(v / 6 + 0.5 + (rand() - 0.5) * 0.55, 0, 1);
+    return [46 + 159 * v, 124 + 114 * v, 183 + 65 * v];
+  }
+
+  var E = 112, mu = 0.30;
+  var px = new Uint8ClampedArray(w * h * 4);
+  var same = new Int32Array(w);
+
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) same[x] = x;
+    for (var x2 = 0; x2 < w; x2++) {
+      var z = depth[y * w + x2];
+      var sep = Math.round((1 - mu * z) * E / (2 - mu * z));
+      var left = x2 - (sep >> 1), right = left + sep;
+      if (left >= 0 && right < w) {
+        var visible = true, tt = 1, zt;
+        do {
+          zt = z + 2 * (2 - mu * z) * tt / (mu * E);
+          var aa = x2 - tt, bb = x2 + tt;
+          visible = (aa < 0 || depth[y * w + aa] < zt) && (bb >= w || depth[y * w + bb] < zt);
+          tt++;
+        } while (visible && zt < 1);
+        if (visible) {
+          var l = same[left];
+          while (l !== left && l !== right) {
+            if (l < right) { left = l; l = same[left]; }
+            else { same[left] = right; left = right; l = same[left]; right = l; }
+          }
+          same[left] = right;
+        }
+      }
+    }
+    for (var x3 = w - 1; x3 >= 0; x3--) {
+      var o = (y * w + x3) * 4;
+      if (same[x3] === x3) {
+        var cc = tex(x3, y);
+        px[o] = cc[0]; px[o + 1] = cc[1]; px[o + 2] = cc[2];
+      } else {
+        var sp = (y * w + same[x3]) * 4;
+        px[o] = px[sp]; px[o + 1] = px[sp + 1]; px[o + 2] = px[sp + 2];
+      }
+      px[o + 3] = 255;
+    }
+  }
+  return px;
+}
+
+// A complete test stereogram with a known answer: the shark, 780x460 by default.
+export function makeTestStereogram(w, h, rand) {
+  w = w || 780; h = h || 460;
+  var depth = sharkDepth(w, h);
+  return { data: renderStereogram(depth, w, h, rand), w: w, h: h, depth: depth };
 }
