@@ -22,7 +22,7 @@ An autostereogram is a wallpaper pattern that repeats every **P** pixels. Wherev
 
 3. **Read off the depth.** `depth = P − s`. Nearer means a tighter spacing means a bigger value. A parabola fitted through the matching cost at `s−1, s, s+1` refines each match to sub-pixel precision, so gradients come out smooth instead of terraced, and the depth range is stretched to the band the image actually uses (robust 1–99% cut) so the shape has contrast.
 
-4. **Clean and render.** A 3×3 median kills the outliers, optional box passes smooth the surface, then it draws in one of five views: shaded **relief**, a **depth** ramp, **contour** bands, a **fused 3D** view (the poster's own pattern draped in depth with motion parallax — the closest a flat screen gets to what fused eyes see), or an orbitable WebGL **model** of the recovered surface. **Photo color** tints the relief and contour views with the poster's own local pattern colour, taken from a period-scale blur — the raw pixels are pattern noise and carry no object colour.
+4. **Clean and render.** A 3×3 median kills the outliers, optional box passes smooth the surface, then it draws in one of six views: shaded **relief**, a **depth** ramp, **contour** bands, a **fused 3D** view (the poster's own pattern draped in depth with motion parallax — the closest a flat screen gets to what fused eyes see), an orbitable WebGL **model** of the recovered surface, or the same surface as **Gaussian splats**. **Photo color** tints the relief and contour views with the poster's own local pattern colour, taken from a period-scale blur — the raw pixels are pattern noise and carry no object colour.
 
 This is stereo matching where the left and right images happen to be the same picture. The rightmost strip (one search width) has no partner to match against and is trimmed.
 
@@ -35,6 +35,13 @@ Validated against a synthetic stereogram with a known depth map: the period lock
 - **Make a test stereogram** synthesises a real one with a known answer (a shark hidden in a blue water texture, like the classic poster), so you can watch the decoder pull it back out and confirm the thing works before trusting it on a real image.
 - **Fused 3D** sways the viewpoint on its own and follows your mouse; **Model** is drag-to-orbit. Both respect the system reduce-motion setting.
 - **Save** exports whatever view is showing as a PNG.
+- **Splats** shows the surface as 3D Gaussian splats, and **Export .ply** downloads them as a standard 3DGS `.ply` that splat viewers such as [SuperSplat](https://superspl.at/editor) open. **Shape only** (on by default) leaves out the flat background so you get just the hidden object.
+
+## Gaussian splat export
+
+`splat.js` turns the depth map into gaussians: one per 2×2 block of pixels, sitting on the recovered surface, flattened along its normal and stretched along slopes so the sheet stays closed. Colour is the shaded relief (or the poster's local tint with **Photo color**), with the lighting baked in, since splat viewers add none. The file uses the reference 3DGS layout (`x y z nx ny nz f_dc_0..2 opacity scale_0..2 rot_0..3`, binary little-endian) with degree-0 colour only, and the 3DGS/COLMAP axes: x right, y down, z away from the viewer.
+
+It is a front-facing relief, not a full object: the stereogram only encodes the side facing you, so there is no back. The in-page **Splats** view draws exactly what the file holds, projecting each gaussian to a screen-space ellipse and blending back to front, in plain WebGL with no libraries.
 
 ## Limitations
 
