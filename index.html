@@ -70,7 +70,8 @@
   .ruler .tick.k{height:16px;background:var(--near)}
   .ruler .cap{position:absolute;left:0;top:0;font-family:"IBM Plex Mono",monospace;font-size:10px;color:var(--muted);letter-spacing:.1em}
 
-  .controls{margin-top:20px;border:1px solid var(--line);border-radius:var(--radius);padding:18px;display:grid;grid-template-columns:1fr 1fr auto;gap:22px;align-items:end}
+  .controls{margin-top:20px;border:1px solid var(--line);border-radius:var(--radius);padding:18px;display:grid;grid-template-columns:1fr 1fr minmax(0,2.2fr);gap:22px;align-items:end}
+  .controls .splatctl{grid-column:1 / -1}
   @media(max-width:820px){.controls{grid-template-columns:1fr}}
   .ctl label{display:block;font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
   .ctl label b{color:var(--chalk);font-weight:500;float:right;letter-spacing:.04em}
@@ -154,8 +155,16 @@
           <button id="m-contour" aria-pressed="false">Contour</button>
           <button id="m-parallax" aria-pressed="false" title="The poster's own pattern floating in depth — what your eyes see when it fuses. Move the mouse over it to peek around.">Fused 3D</button>
           <button id="m-surface" aria-pressed="false" title="The reconstructed surface as a real 3D model — drag to orbit it.">Model</button>
+          <button id="m-splat" aria-pressed="false" title="The surface as 3D Gaussian splats, exactly as the .ply export holds them — drag to orbit.">Splats</button>
           <button id="m-color" aria-pressed="true" title="Applies to Relief &amp; Contour">Photo color</button>
           <button id="save">Save</button>
+        </div>
+      </div>
+      <div class="ctl splatctl">
+        <label>Gaussian splat</label>
+        <div class="modes">
+          <button id="m-bg" aria-pressed="true" title="Leave out the flat background so the splat is just the hidden shape">Shape only</button>
+          <button id="export-ply" title="Download the surface as a standard 3D Gaussian splat .ply, for SuperSplat and other splat viewers">Export .ply</button>
         </div>
       </div>
     </div>
@@ -167,8 +176,10 @@
 <script type="module">
 "use strict";
 import { clamp, boxH, boxV, polish, decodeJob, ramp, makeTestStereogram } from "./decoder.js";
+import { depthToSplats, splatCovariances, encodeSplatPly } from "./splat.js";
 
-var SRC=null, DEPTH=null, SHIFT=null, DW=0, DH=0, POL=null, PERIOD=100, MODE="relief", COLORSRC=true, busy=false;
+var SRC=null, DEPTH=null, SHIFT=null, DW=0, DH=0, POL=null, PERIOD=100, MODE="relief", COLORSRC=true, SHAPEONLY=true, busy=false;
+var ORBIT = { yaw: 0, pitch: 0.45, drag: null };   // shared by the Model and Splats views
 var $=function(id){return document.getElementById(id);};
 
 // Nothing fails silently: every error lands here, in view.
@@ -482,6 +493,25 @@ function mul4(a, b){          // column-major 4x4
       o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
   return o;
 }
+// The orbit camera both 3D views share: auto-sway unless dragging or reduced motion.
+function orbitCamera(now, t0, cv){
+  var reduced = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var yaw = ORBIT.yaw + (ORBIT.drag || reduced ? 0 : 0.30 * Math.sin((now - t0) / 2400));
+  var cy = Math.cos(yaw), sy3 = Math.sin(yaw), cx = Math.cos(ORBIT.pitch), sx3 = Math.sin(ORBIT.pitch);
+  var rotY = new Float32Array([cy,0,-sy3,0,  0,1,0,0,  sy3,0,cy,0,  0,0,0,1]);
+  var rotX = new Float32Array([1,0,0,0,  0,cx,sx3,0,  0,-sx3,cx,0,  0,0,0,1]);
+  var f = 1 / Math.tan(0.42), asp2 = cv.width / cv.height, nr = 0.1, fr2 = 10;
+  return {
+    R: mul4(rotX, rotY), f: f, asp: asp2,
+    P: new Float32Array([f/asp2,0,0,0,  0,f,0,0,  0,0,(fr2+nr)/(nr-fr2),-1,  0,0,2*fr2*nr/(nr-fr2),0]),
+    T: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-0.05,-2.3,1])
+  };
+}
+// Both views share one WebGL context; clear the other view's attribute state.
+function resetAttribs(gl){
+  var n = gl.getParameter(gl.MAX_VERTEX_ATTRIBS);
+  for (var i = 0; i < n; i++) gl.disableVertexAttribArray(i);
+}
 function surfaceGL(){
   var cv = $("gl");
   if (SURF && SURF.gl && !SURF.gl.isContextLost()) return SURF.gl;
@@ -516,7 +546,7 @@ function startSurface(d){
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)){
       say("Could not build the 3D shader", gl.getProgramInfoLog(pr) || "", true, 1); return;
     }
-    SURF = { gl: gl, pr: pr, raf: 0, yaw: 0, pitch: 0.45, drag: null,
+    SURF = { gl: gl, pr: pr, raf: 0,
              vb: gl.createBuffer(), ib: gl.createBuffer(), nTri: 0 };
   }
 
@@ -568,29 +598,23 @@ function startSurface(d){
 
   var pr2 = SURF.pr;
   gl.useProgram(pr2);
+  resetAttribs(gl);
   var locP = gl.getAttribLocation(pr2, "aP"), locN = gl.getAttribLocation(pr2, "aN"), locC = gl.getAttribLocation(pr2, "aC");
   gl.enableVertexAttribArray(locP); gl.enableVertexAttribArray(locN); gl.enableVertexAttribArray(locC);
   gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 36, 0);
   gl.vertexAttribPointer(locN, 3, gl.FLOAT, false, 36, 12);
   gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 36, 24);
   var locM = gl.getUniformLocation(pr2, "uM"), locR = gl.getUniformLocation(pr2, "uR");
-  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
   gl.viewport(0, 0, cv.width, cv.height);
   gl.clearColor(11/255, 17/255, 25/255, 1);
 
-  var reduced = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   var t0 = performance.now();
   function draw(now){
     if (!SURF || MODE !== "surface") return;
-    var yaw = SURF.yaw + (SURF.drag || reduced ? 0 : 0.30 * Math.sin((now - t0) / 2400));
-    var cy = Math.cos(yaw), sy3 = Math.sin(yaw), cx = Math.cos(SURF.pitch), sx3 = Math.sin(SURF.pitch);
-    var rotY = new Float32Array([cy,0,-sy3,0,  0,1,0,0,  sy3,0,cy,0,  0,0,0,1]);
-    var rotX = new Float32Array([1,0,0,0,  0,cx,sx3,0,  0,-sx3,cx,0,  0,0,0,1]);
-    var R = mul4(rotX, rotY);
-    var f = 1 / Math.tan(0.42), asp2 = cv.width / cv.height, nr = 0.1, fr2 = 10;
-    var P = new Float32Array([f/asp2,0,0,0,  0,f,0,0,  0,0,(fr2+nr)/(nr-fr2),-1,  0,0,2*fr2*nr/(nr-fr2),0]);
-    var T = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-0.05,-2.3,1]);
-    gl.uniformMatrix4fv(locM, false, mul4(P, mul4(T, R)));
+    var cam = orbitCamera(now, t0, cv);
+    var R = cam.R;
+    gl.uniformMatrix4fv(locM, false, mul4(cam.P, mul4(cam.T, R)));
     gl.uniformMatrix4fv(locR, false, R);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.drawElements(gl.TRIANGLES, SURF.nTri, gl.UNSIGNED_SHORT, 0);
@@ -599,35 +623,177 @@ function startSurface(d){
   SURF.raf = requestAnimationFrame(draw);
 }
 $("gl").addEventListener("pointerdown", function(ev){
-  if (!SURF) return;
-  SURF.drag = { x: ev.clientX, y: ev.clientY, yaw: SURF.yaw, pitch: SURF.pitch };
+  ORBIT.drag = { x: ev.clientX, y: ev.clientY, yaw: ORBIT.yaw, pitch: ORBIT.pitch };
   this.setPointerCapture(ev.pointerId);
   this.style.cursor = "grabbing";
 });
 $("gl").addEventListener("pointermove", function(ev){
-  if (!SURF || !SURF.drag) return;
-  SURF.yaw = SURF.drag.yaw + (ev.clientX - SURF.drag.x) * 0.008;
-  SURF.pitch = clamp(SURF.drag.pitch + (ev.clientY - SURF.drag.y) * 0.006, -0.4, 1.25);
+  if (!ORBIT.drag) return;
+  ORBIT.yaw = ORBIT.drag.yaw + (ev.clientX - ORBIT.drag.x) * 0.008;
+  ORBIT.pitch = clamp(ORBIT.drag.pitch + (ev.clientY - ORBIT.drag.y) * 0.006, -0.4, 1.25);
 });
 $("gl").addEventListener("pointerup", function(){
-  if (SURF) SURF.drag = null;
+  ORBIT.drag = null;
   this.style.cursor = "grab";
 });
+
+// ---------------------------------------------------------------- splats
+// The surface as 3D Gaussian splats: the same set the .ply export writes, drawn
+// the way a splat viewer draws them. Each gaussian's 3D covariance is projected
+// to a 2D ellipse on screen (EWA), rasterised as a point sprite, and blended
+// back to front, re-sorted whenever the view turns.
+var SPLATS = null, SPL = null;
+function currentSplats(d){
+  var key = d.length + ":" + COLORSRC + ":" + SHAPEONLY + ":" + PERIOD;
+  if (SPLATS && SPLATS.d === d && SPLATS.key === key) return SPLATS.s;
+  var s = depthToSplats(d, DW, DH, { step: 2, minDepth: SHAPEONLY ? 0.06 : 0, colors: reliefPixels(d) });
+  SPLATS = { d: d, key: key, s: s, gpu: null };
+  return s;
+}
+function stopSplats(){
+  if (SPL && SPL.raf){ cancelAnimationFrame(SPL.raf); SPL.raf = 0; }
+}
+function splatProgram(gl){
+  function sh(type, src){
+    var o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); return o;
+  }
+  var vs = sh(gl.VERTEX_SHADER,
+    "attribute vec3 aP; attribute vec4 aC; attribute vec3 aA; attribute vec3 aB;" +
+    "uniform mat4 uMV; uniform mat4 uP; uniform mat3 uW; uniform vec2 uF;" +
+    "varying vec4 vC; varying vec3 vK; varying float vR;" +
+    "void main(){" +
+    "  vec4 t = uMV * vec4(aP, 1.0);" +
+    "  float z = -t.z;" +
+    "  gl_Position = uP * t;" +
+    "  if (z < 0.2){ gl_PointSize = 0.0; return; }" +
+    "  mat3 S = mat3(aA.x, aA.y, aA.z,  aA.y, aB.x, aB.y,  aA.z, aB.y, aB.z);" +
+    "  mat3 J = mat3(uF.x/z, 0.0, 0.0,  0.0, uF.y/z, 0.0,  uF.x*t.x/(z*z), uF.y*t.y/(z*z), 0.0);" +
+    "  mat3 M = J * uW;" +
+    "  mat3 C = M * S * mat3(M[0][0], M[1][0], M[2][0],  M[0][1], M[1][1], M[2][1],  M[0][2], M[1][2], M[2][2]);" +
+    "  float a = C[0][0] + 0.3, b = C[0][1], c = C[1][1] + 0.3;" +   // low-pass: >= ~1px
+    "  float det = a*c - b*b;" +
+    "  float mid = 0.5*(a + c), lam = mid + sqrt(max(0.1, mid*mid - det));" +
+    "  vR = min(ceil(3.0*sqrt(lam)), 128.0);" +
+    "  gl_PointSize = 2.0*vR;" +
+    "  vK = vec3(c, -b, a) / det;" +
+    "  vC = aC;" +
+    "}");
+  var fs = sh(gl.FRAGMENT_SHADER,
+    "precision mediump float; varying vec4 vC; varying vec3 vK; varying float vR;" +
+    "void main(){" +
+    "  vec2 d = (gl_PointCoord - 0.5) * 2.0 * vR; d.y = -d.y;" +
+    "  float p = -0.5*(vK.x*d.x*d.x + 2.0*vK.y*d.x*d.y + vK.z*d.y*d.y);" +
+    "  if (p > 0.0) discard;" +
+    "  float al = min(0.99, vC.a * exp(p));" +
+    "  if (al < 1.0/255.0) discard;" +
+    "  gl_FragColor = vec4(vC.rgb * al, al);" +
+    "}");
+  var pr = gl.createProgram();
+  gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr);
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) return null;
+  return pr;
+}
+function startSplats(d){
+  stopSplats();
+  var cv = $("gl");
+  cv.width = DW; cv.height = DH;
+  var gl = surfaceGL();
+  if (!gl){ say("This browser has no WebGL for the Splats view", "", true, 1); return; }
+  if (!SPL || SPL.gl !== gl){
+    var pr = splatProgram(gl);
+    if (!pr){ say("Could not build the splat shader", "", true, 1); return; }
+    SPL = { gl: gl, pr: pr, raf: 0, vb: gl.createBuffer() };
+  }
+  var s = currentSplats(d), n = s.count;
+  if (!n){ gl.clearColor(11/255, 17/255, 25/255, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    say("No shape to show", "Every sample is background. Turn off Shape only.", true, 1); return; }
+
+  // Splats live in 3DGS coordinates (y down, z away); the viewer is y up,
+  // z toward you, like the Model view, so flip y and z.
+  if (!SPLATS.gpu){
+    var cov = splatCovariances(s), src = new Float32Array(n*13);
+    for (var i = 0; i < n; i++){
+      var o = i*13, p = i*3, c6 = i*6;
+      src[o] = s.positions[p]; src[o+1] = -s.positions[p+1]; src[o+2] = -s.positions[p+2];
+      src[o+3] = s.colors[p]; src[o+4] = s.colors[p+1]; src[o+5] = s.colors[p+2]; src[o+6] = s.opacities[i];
+      // flipping y and z negates the xy and xz terms only
+      src[o+7] = cov[c6]; src[o+8] = -cov[c6+1]; src[o+9] = -cov[c6+2];
+      src[o+10] = cov[c6+3]; src[o+11] = cov[c6+4]; src[o+12] = cov[c6+5];
+    }
+    SPLATS.gpu = { src: src, sorted: new Float32Array(n*13), keys: new Uint16Array(n),
+                   order: new Uint32Array(n), counts: new Uint32Array(65537) };
+  }
+  var G = SPLATS.gpu;
+
+  var pr2 = SPL.pr;
+  gl.useProgram(pr2);
+  resetAttribs(gl);
+  gl.bindBuffer(gl.ARRAY_BUFFER, SPL.vb);
+  gl.bufferData(gl.ARRAY_BUFFER, G.sorted.byteLength, gl.DYNAMIC_DRAW);
+  var L = ["aP","aC","aA","aB"].map(function(a){ return gl.getAttribLocation(pr2, a); });
+  var sizes = [3,4,3,3], off = 0;
+  L.forEach(function(loc, k){
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, sizes[k], gl.FLOAT, false, 52, off*4);
+    off += sizes[k];
+  });
+  var uMV = gl.getUniformLocation(pr2, "uMV"), uP = gl.getUniformLocation(pr2, "uP"),
+      uW = gl.getUniformLocation(pr2, "uW"), uF = gl.getUniformLocation(pr2, "uF");
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);    // premultiplied, back to front
+  gl.viewport(0, 0, cv.width, cv.height);
+  gl.clearColor(11/255, 17/255, 25/255, 1);
+
+  var lastView = null, t0 = performance.now();
+  function sortFor(MV){
+    // 16-bit counting sort on view depth, farthest first
+    var src = G.src, keys = G.keys, counts = G.counts, order = G.order, out = G.sorted;
+    var m2 = MV[2], m6 = MV[6], m10 = MV[10], lo = Infinity, hi = -Infinity, zs = new Float32Array(n);
+    for (var i = 0; i < n; i++){
+      var z = m2*src[i*13] + m6*src[i*13+1] + m10*src[i*13+2];
+      zs[i] = z; if (z < lo) lo = z; if (z > hi) hi = z;
+    }
+    var k = 65535 / Math.max(1e-9, hi - lo);
+    counts.fill(0);
+    for (var j = 0; j < n; j++){ keys[j] = ((zs[j] - lo) * k) | 0; counts[keys[j] + 1]++; }
+    for (var b = 1; b < 65537; b++) counts[b] += counts[b-1];
+    for (var j2 = 0; j2 < n; j2++) order[counts[keys[j2]]++] = j2;  // ascending z = farthest first
+    for (var r = 0; r < n; r++) out.set(src.subarray(order[r]*13, order[r]*13 + 13), r*13);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, out);
+  }
+  function draw(now){
+    if (!SPL || MODE !== "splat") return;
+    var cam = orbitCamera(now, t0, cv), MV = mul4(cam.T, cam.R), R = cam.R;
+    var view = MV[2].toFixed(3) + MV[6].toFixed(3) + MV[10].toFixed(3);
+    if (view !== lastView){ sortFor(MV); lastView = view; }
+    gl.uniformMatrix4fv(uMV, false, MV);
+    gl.uniformMatrix4fv(uP, false, cam.P);
+    gl.uniformMatrix3fv(uW, false, new Float32Array([R[0],R[1],R[2], R[4],R[5],R[6], R[8],R[9],R[10]]));
+    gl.uniform2f(uF, cam.f / cam.asp * cv.width / 2, cam.f * cv.height / 2);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.POINTS, 0, n);
+    SPL.raf = requestAnimationFrame(draw);
+  }
+  SPL.raf = requestAnimationFrame(draw);
+}
 
 function paint(){
   if (!DEPTH) return;
   var d = polishedDepth();
   if (!d) return;                     // keep the current picture until smoothing lands
-  var isSurf = MODE === "surface";
-  $("gl").style.display = isSurf ? "block" : "none";
-  $("out").style.display = isSurf ? "none" : "block";
-  if (isSurf){ stopParallax(); startSurface(d); return; }
-  stopSurface();
+  var isGL = MODE === "surface" || MODE === "splat";
+  $("gl").style.display = isGL ? "block" : "none";
+  $("out").style.display = isGL ? "none" : "block";
+  if (MODE === "surface"){ stopParallax(); stopSplats(); startSurface(d); return; }
+  if (MODE === "splat"){ stopParallax(); stopSurface(); startSplats(d); return; }
+  stopSurface(); stopSplats();
   if (MODE === "parallax"){ startParallax(d); return; }
   stopParallax();
   var cv = $("out"); cv.width = DW; cv.height = DH;
   var ctx = cv.getContext("2d");
   var img = ctx.createImageData(DW, DH), px = img.data;
+  if (MODE === "relief"){ px.set(reliefPixels(d)); ctx.putImageData(img, 0, 0); return; }
 
   for (var y = 0; y < DH; y++){
     for (var x = 0; x < DW; x++){
@@ -642,24 +808,36 @@ function paint(){
         c = COLORSRC ? samplePhoto(x, y) : ramp(band / (bands-1));
         var kk = edge ? 1 : 0.16;
         r = 14 + (c[0]-14)*kk; g = 21 + (c[1]-21)*kk; b = 30 + (c[2]-30)*kk;
-      } else {
-        var zx = d[clamp(x+1,0,DW-1) + y*DW] - d[clamp(x-1,0,DW-1) + y*DW];
-        var zy = d[x + clamp(y+1,0,DH-1)*DW] - d[x + clamp(y-1,0,DH-1)*DW];
-        var nx = -zx*26, ny = -zy*26, nz = 1;
-        var len = Math.sqrt(nx*nx + ny*ny + nz*nz); nx/=len; ny/=len; nz/=len;
-        var lum = clamp(nx*(-0.42) + ny*(-0.60) + nz*0.68, 0, 1);
-        var lit = 0.20 + 0.95*lum;
-        c = COLORSRC ? samplePhoto(x, y) : ramp(0.30 + 0.55*z);
-        r = clamp(c[0]*lit,0,255); g = clamp(c[1]*lit,0,255); b = clamp(c[2]*lit,0,255);
-        if (COLORSRC){ // photo tint is flat in depth, so let the far plane recede
-          var fog = 0.50 * (1 - z);
-          r += (11 - r)*fog; g += (17 - g)*fog; b += (25 - b)*fog;
-        }
       }
       px[o]=r; px[o+1]=g; px[o+2]=b; px[o+3]=255;
     }
   }
   ctx.putImageData(img, 0, 0);
+}
+
+// The shaded relief as RGBA. Also the colour the splats carry: a splat viewer
+// adds no lighting of its own, so the shading is baked in.
+function reliefPixels(d){
+  var px = new Uint8ClampedArray(DW*DH*4);
+  for (var y = 0; y < DH; y++){
+    for (var x = 0; x < DW; x++){
+      var i = y*DW + x, o = i*4, z = d[i], r, g, b, c;
+      var zx = d[clamp(x+1,0,DW-1) + y*DW] - d[clamp(x-1,0,DW-1) + y*DW];
+      var zy = d[x + clamp(y+1,0,DH-1)*DW] - d[x + clamp(y-1,0,DH-1)*DW];
+      var nx = -zx*26, ny = -zy*26, nz = 1;
+      var len = Math.sqrt(nx*nx + ny*ny + nz*nz); nx/=len; ny/=len; nz/=len;
+      var lum = clamp(nx*(-0.42) + ny*(-0.60) + nz*0.68, 0, 1);
+      var lit = 0.20 + 0.95*lum;
+      c = COLORSRC ? samplePhoto(x, y) : ramp(0.30 + 0.55*z);
+      r = clamp(c[0]*lit,0,255); g = clamp(c[1]*lit,0,255); b = clamp(c[2]*lit,0,255);
+      if (COLORSRC){ // photo tint is flat in depth, so let the far plane recede
+        var fog = 0.50 * (1 - z);
+        r += (11 - r)*fog; g += (17 - g)*fog; b += (25 - b)*fog;
+      }
+      px[o]=r; px[o+1]=g; px[o+2]=b; px[o+3]=255;
+    }
+  }
+  return px;
 }
 
 function paintSource(withRuler){
@@ -694,7 +872,7 @@ function run(autoPeriod, period){
   if (busy && engine){ engine.terminate(); engine = null; }
   polishInFlight = false;
   if (autoPeriod){                    // a new image: the old depth no longer lines up with SRC
-    DEPTH = null; POL = null; stopParallax(); stopSurface();
+    DEPTH = null; POL = null; SPLATS = null; stopParallax(); stopSurface(); stopSplats();
   }
   busy = true;
   CUR = { job: ++jobSeq, autoPeriod: autoPeriod, period: autoPeriod ? PERIOD : period,
@@ -717,10 +895,10 @@ $("period").addEventListener("input", function(e){ $("pv").textContent = e.targe
 $("period").addEventListener("change", function(e){ run(false, +e.target.value); });
 $("smooth").addEventListener("input", function(e){ $("sv").textContent = e.target.value; schedulePaint(); });
 
-["relief","depth","contour","parallax","surface"].forEach(function(m){
+["relief","depth","contour","parallax","surface","splat"].forEach(function(m){
   $("m-"+m).onclick = function(){
     MODE = m;
-    ["relief","depth","contour","parallax","surface"].forEach(function(k){ $("m-"+k).setAttribute("aria-pressed", String(k===m)); });
+    ["relief","depth","contour","parallax","surface","splat"].forEach(function(k){ $("m-"+k).setAttribute("aria-pressed", String(k===m)); });
     paint();
   };
 });
@@ -732,8 +910,25 @@ $("m-color").onclick = function(){
 $("save").onclick = function(){
   var a = document.createElement("a");
   a.download = "revealed-" + MODE + ".png";
-  a.href = (MODE === "surface" ? $("gl") : $("out")).toDataURL("image/png");
+  a.href = (MODE === "surface" || MODE === "splat" ? $("gl") : $("out")).toDataURL("image/png");
   a.click();
+};
+$("m-bg").onclick = function(){
+  SHAPEONLY = !SHAPEONLY;
+  $("m-bg").setAttribute("aria-pressed", String(SHAPEONLY));
+  paint();
+};
+$("export-ply").onclick = function(){
+  if (!DEPTH){ say("Nothing to export yet", "Decode a stereogram first.", true, 1); return; }
+  var d = polishedDepth();
+  if (!d){ say("Still smoothing", "Try again in a moment.", true, 1); return; }
+  var s = currentSplats(d);
+  if (!s.count){ say("No shape to export", "Every sample is background. Turn off Shape only.", true, 1); return; }
+  var url = URL.createObjectURL(new Blob([encodeSplatPly(s)], {type: "application/octet-stream"}));
+  var a = document.createElement("a");
+  a.download = "magic-eye-splat.ply"; a.href = url; a.click();
+  setTimeout(function(){ URL.revokeObjectURL(url); }, 5000);
+  say("Exported " + s.count.toLocaleString() + " gaussians", "", false, 1);
 };
 
 // ---------------------------------------------------------------- sample
