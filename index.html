@@ -166,9 +166,9 @@
 
 <script type="module">
 "use strict";
-import { clamp, boxH, boxV, median3, polish, detectPeriod, decodeDepth } from "./decoder.js";
+import { clamp, boxH, boxV, polish, decodeJob } from "./decoder.js";
 
-var SRC=null, DEPTH=null, SHIFT=null, DW=0, DH=0, PERIOD=100, MODE="relief", COLORSRC=true, busy=false;
+var SRC=null, DEPTH=null, SHIFT=null, DW=0, DH=0, POL=null, PERIOD=100, MODE="relief", COLORSRC=true, busy=false;
 var $=function(id){return document.getElementById(id);};
 
 // Nothing fails silently: every error lands here, in view.
@@ -275,12 +275,89 @@ Array.prototype.forEach.call(document.querySelectorAll("button.samplecard"), fun
 });
 
 // ---------------------------------------------------------------- decode
-function decode(period, done){
-  say("Measuring pattern spacing", "", false, 0.4);
-  var res = decodeDepth(SRC.data, SRC.w, SRC.h, period);
-  if (!res){ say("Period " + period + " px is too wide for this image", "Lower the period slider.", true, 1); busy = false; return; }
-  DEPTH = res.depth; SHIFT = res.shift; DW = res.dw; DH = res.dh;
-  done();
+// The heavy lifting runs in decode-worker.js so the page never freezes. A newer
+// request cancels a stale one by terminating the worker outright (the decode is
+// one synchronous loop, so there is nothing gentler to interrupt). If module
+// workers are unavailable, the same decodeJob runs here on the main thread.
+var engine = null, useInline = typeof Worker === "undefined";
+var jobSeq = 0, CUR = null, polishJob = 0, polishInFlight = false;
+
+function spawnWorker(){
+  var w;
+  try { w = new Worker("./decode-worker.js", {type: "module"}); }
+  catch (e){ useInline = true; return null; }
+  w.onmessage = function(e){ if (engine === w) onWorkerMessage(e.data); };
+  w.onerror = function(ev){            // the worker script itself failed to load
+    if (ev && ev.preventDefault) ev.preventDefault();
+    if (engine !== w) return;
+    w.terminate(); engine = null; useInline = true; polishInFlight = false;
+    if (busy) runInline(CUR); else if (DEPTH) paint();
+  };
+  return w;
+}
+
+function onWorkerMessage(m){
+  if (m.type === "progress"){
+    if (busy && m.job === CUR.job) say(m.stage, "", false, m.frac);
+  } else if (m.type === "decoded"){
+    if (!busy || m.job !== CUR.job) return;
+    onDecoded(CUR, m.depth ? {
+      period: m.period, depth: new Float32Array(m.depth), shift: new Int16Array(m.shift),
+      dw: m.dw, dh: m.dh, passes: m.passes, polished: new Float32Array(m.polished)
+    } : m);
+  } else if (m.type === "polished"){
+    if (m.job !== polishJob) return;
+    polishInFlight = false;
+    POL = { passes: m.passes, d: new Float32Array(m.polished) };
+    paint();                            // re-requests if the slider moved on meanwhile
+  } else if (m.type === "error"){
+    if (busy && m.job === CUR.job){ busy = false; say("Decoding failed", m.message, true, 1); }
+    else if (m.job === polishJob){ polishInFlight = false; say("Smoothing failed", m.message, true, 1); }
+  }
+}
+
+function runInline(cur){
+  setTimeout(function(){
+    if (!busy || CUR !== cur) return;
+    try {
+      onDecoded(cur, decodeJob({ data: SRC.data, w: SRC.w, h: SRC.h,
+        autoPeriod: cur.autoPeriod, period: cur.period, passes: cur.passes }));
+    } catch (err){
+      busy = false;
+      say("Decoding failed", String(err && err.message || err), true, 1);
+    }
+  }, 30);
+}
+
+function onDecoded(cur, r){
+  busy = false;
+  if (cur.autoPeriod){
+    var sl = $("period");
+    sl.max = Math.max(40, Math.min(320, Math.floor(SRC.w / 2.6)));
+    sl.value = r.period;
+  }
+  $("pv").textContent = r.period;
+  if (!r.depth){ say("Period " + r.period + " px is too wide for this image", "Lower the period slider.", true, 1); return; }
+  PERIOD = r.period;
+  DEPTH = r.depth; SHIFT = r.shift; DW = r.dw; DH = r.dh;
+  POL = { passes: r.passes, d: r.polished };
+  paintSource(true);
+  paint();
+  say("Revealed \u2014 pattern repeats every " + PERIOD + " px", "", false, 1);
+}
+
+// The depth field smoothed at the current slider value, or null while the
+// worker is still computing it (paint() runs again when it lands).
+function polishedDepth(){
+  var want = +$("smooth").value;
+  if (POL && POL.passes === want) return POL.d;
+  if (busy) return POL ? POL.d : null; // the decode in flight polishes at the new value
+  if (useInline || !engine){ POL = { passes: want, d: polish(DEPTH, DW, DH, want) }; return POL.d; }
+  if (!polishInFlight){
+    polishInFlight = true; polishJob = ++jobSeq;
+    engine.postMessage({ type: "polish", job: polishJob, passes: want });
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- render
@@ -326,9 +403,8 @@ var PAR = null;
 function stopParallax(){
   if (PAR){ cancelAnimationFrame(PAR.raf); PAR = null; }
 }
-function startParallax(){
+function startParallax(d){
   stopParallax();
-  var d = polish(DEPTH, DW, DH, +$("smooth").value);
   var lit = new Float32Array(DW*DH);   // gentle relief so a still frame still reads
   var fogK = new Float32Array(DW*DH);  // aerial perspective: the far plane recedes
   var edge = new Float32Array(DW*DH);  // half-occlusion zones: strips only one eye
@@ -418,7 +494,7 @@ function surfaceGL(){
   if (SURF && SURF.gl && !SURF.gl.isContextLost()) return SURF.gl;
   return cv.getContext("webgl", {antialias: true, preserveDrawingBuffer: true});
 }
-function startSurface(){
+function startSurface(d){
   stopSurface();
   var cv = $("gl");
   cv.width = DW; cv.height = DH;
@@ -452,7 +528,6 @@ function startSurface(){
   }
 
   // ---- mesh from the polished depth field
-  var d = polish(DEPTH, DW, DH, +$("smooth").value);
   var GW = Math.min(200, DW);
   var GH = Math.max(2, Math.min(Math.round(GW * DH / DW), Math.floor(64000 / GW)));
   var aspect = DH / DW, ZS = 0.55;
@@ -548,14 +623,15 @@ $("gl").addEventListener("pointerup", function(){
 
 function paint(){
   if (!DEPTH) return;
+  var d = polishedDepth();
+  if (!d) return;                     // keep the current picture until smoothing lands
   var isSurf = MODE === "surface";
   $("gl").style.display = isSurf ? "block" : "none";
   $("out").style.display = isSurf ? "none" : "block";
-  if (isSurf){ stopParallax(); startSurface(); return; }
+  if (isSurf){ stopParallax(); startSurface(d); return; }
   stopSurface();
-  if (MODE === "parallax"){ startParallax(); return; }
+  if (MODE === "parallax"){ startParallax(d); return; }
   stopParallax();
-  var d = polish(DEPTH, DW, DH, +$("smooth").value);
   var cv = $("out"); cv.width = DW; cv.height = DH;
   var ctx = cv.getContext("2d");
   var img = ctx.createImageData(DW, DH), px = img.data;
@@ -618,36 +694,35 @@ function drawRuler(){
 window.addEventListener("resize", function(){ if (SRC && DEPTH) drawRuler(); });
 
 // ---------------------------------------------------------------- driver
-function run(autoPeriod){
-  if (busy || !SRC) return;
+// Never blocks: posts the job and returns. A new request while one is running
+// replaces it, so dragging the period slider always lands on the latest value.
+function run(autoPeriod, period){
+  if (!SRC) return;
+  if (busy && engine){ engine.terminate(); engine = null; }
+  polishInFlight = false;
+  if (autoPeriod){                    // a new image: the old depth no longer lines up with SRC
+    DEPTH = null; POL = null; stopParallax(); stopSurface();
+  }
   busy = true;
-  say("Reading the pattern", "", false, 0.08);
+  CUR = { job: ++jobSeq, autoPeriod: autoPeriod, period: autoPeriod ? PERIOD : period,
+          passes: +$("smooth").value };
+  say(autoPeriod ? "Reading the pattern" : "Measuring pattern spacing", "", false, 0.03);
+  if (!useInline && !engine) engine = spawnWorker();
+  if (useInline || !engine) return runInline(CUR);
+  var copy = SRC.data.slice();        // transfer a copy; SRC stays usable here
+  engine.postMessage({ type: "decode", job: CUR.job, data: copy.buffer, w: SRC.w, h: SRC.h,
+    autoPeriod: autoPeriod, period: CUR.period, passes: CUR.passes }, [copy.buffer]);
+}
 
-  setTimeout(function(){
-    try {
-      if (autoPeriod){
-        PERIOD = detectPeriod(SRC.data, SRC.w, SRC.h).period;
-        var sl = $("period");
-        sl.max = Math.max(40, Math.min(320, Math.floor(SRC.w / 2.6)));
-        sl.value = PERIOD;
-      }
-      $("pv").textContent = PERIOD;
-      decode(PERIOD, function(){
-        paintSource(true);
-        paint();
-        say("Revealed \u2014 pattern repeats every " + PERIOD + " px", "", false, 1);
-        busy = false;
-      });
-    } catch (err){
-      say("Decoding failed", String(err && err.message || err), true, 1);
-      busy = false;
-    }
-  }, 30);
+var paintQueued = 0;
+function schedulePaint(){
+  if (paintQueued) return;
+  paintQueued = requestAnimationFrame(function(){ paintQueued = 0; paint(); });
 }
 
 $("period").addEventListener("input", function(e){ $("pv").textContent = e.target.value; });
-$("period").addEventListener("change", function(e){ PERIOD = +e.target.value; run(false); });
-$("smooth").addEventListener("input", function(e){ $("sv").textContent = e.target.value; paint(); });
+$("period").addEventListener("change", function(e){ run(false, +e.target.value); });
+$("smooth").addEventListener("input", function(e){ $("sv").textContent = e.target.value; schedulePaint(); });
 
 ["relief","depth","contour","parallax","surface"].forEach(function(m){
   $("m-"+m).onclick = function(){

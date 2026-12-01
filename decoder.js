@@ -15,16 +15,37 @@ export function boxH(buf, w, h, r) {
   return out;
 }
 
+// Exact 3x3 median via a fixed 19-exchange network (Paeth / Devillard).
+// Same result as sorting the 9 samples, ~10x faster than Array.prototype.sort.
 export function median3(src, w, h) {
-  var out = new Float32Array(w * h), v = new Array(9);
+  var out = new Float32Array(w * h);
   for (var y = 0; y < h; y++) {
+    var ru = clamp(y - 1, 0, h - 1) * w, rc = y * w, rd = clamp(y + 1, 0, h - 1) * w;
     for (var x = 0; x < w; x++) {
-      var n = 0;
-      for (var dy = -1; dy <= 1; dy++)
-        for (var dx = -1; dx <= 1; dx++)
-          v[n++] = src[clamp(y + dy, 0, h - 1) * w + clamp(x + dx, 0, w - 1)];
-      v.sort(function (p, q) { return p - q; });
-      out[y * w + x] = v[4];
+      var xl = x > 0 ? x - 1 : 0, xr = x < w - 1 ? x + 1 : w - 1, t;
+      var p0 = src[ru + xl], p1 = src[ru + x], p2 = src[ru + xr];
+      var p3 = src[rc + xl], p4 = src[rc + x], p5 = src[rc + xr];
+      var p6 = src[rd + xl], p7 = src[rd + x], p8 = src[rd + xr];
+      if (p1 > p2) { t = p1; p1 = p2; p2 = t; }
+      if (p4 > p5) { t = p4; p4 = p5; p5 = t; }
+      if (p7 > p8) { t = p7; p7 = p8; p8 = t; }
+      if (p0 > p1) { t = p0; p0 = p1; p1 = t; }
+      if (p3 > p4) { t = p3; p3 = p4; p4 = t; }
+      if (p6 > p7) { t = p6; p6 = p7; p7 = t; }
+      if (p1 > p2) { t = p1; p1 = p2; p2 = t; }
+      if (p4 > p5) { t = p4; p4 = p5; p5 = t; }
+      if (p7 > p8) { t = p7; p7 = p8; p8 = t; }
+      if (p0 > p3) { t = p0; p0 = p3; p3 = t; }
+      if (p5 > p8) { t = p5; p5 = p8; p8 = t; }
+      if (p4 > p7) { t = p4; p4 = p7; p7 = t; }
+      if (p3 > p6) { t = p3; p3 = p6; p6 = t; }
+      if (p1 > p4) { t = p1; p1 = p4; p4 = t; }
+      if (p2 > p5) { t = p2; p2 = p5; p5 = t; }
+      if (p4 > p7) { t = p4; p4 = p7; p7 = t; }
+      if (p4 > p2) { t = p4; p4 = p2; p2 = t; }
+      if (p6 > p4) { t = p6; p6 = p4; p4 = t; }
+      if (p4 > p2) { t = p4; p4 = p2; p2 = t; }
+      out[rc + x] = p4;
     }
   }
   return out;
@@ -36,7 +57,8 @@ export function polish(depth, w, h, passes) {
   return d;
 }
 
-export function detectPeriod(d, w, h) {
+// onProgress(frac), optional: called with 0..1 as the search advances.
+export function detectPeriod(d, w, h, onProgress) {
   var lo = 20, hi = Math.min(320, Math.floor(w / 2.6));
   if (hi <= lo) return { period: lo, confidence: 0 };
   var cost = new Float64Array(hi + 1);
@@ -51,6 +73,7 @@ export function detectPeriod(d, w, h) {
       }
     }
     cost[s] = n ? sum / n : 1e9;
+    if (onProgress) onProgress((s - lo + 1) / (hi - lo + 1));
   }
   var best = lo;
   for (var s2 = lo; s2 <= hi; s2++) if (cost[s2] < cost[best]) best = s2;
@@ -68,7 +91,8 @@ export function detectPeriod(d, w, h) {
   return { period: best, confidence: confidence };
 }
 
-export function decodeDepth(data, w, h, period) {
+// onProgress(frac), optional: called with 0..1 as the shift sweep advances.
+export function decodeDepth(data, w, h, period, onProgress) {
   var d = data;
   var sMin = Math.max(8, Math.round(period * 0.70));
   var sMax = Math.max(sMin + 2, Math.round(period * 1.05));
@@ -102,6 +126,7 @@ export function decodeDepth(data, w, h, period) {
       }
     }
     prevAgg = agg;
+    if (onProgress) onProgress((s - sMin + 1) / (sMax - sMin + 1));
   }
 
   var depth = new Float32Array(dw * h);
@@ -167,4 +192,26 @@ export function boxV(buf, w, h, r) {
     }
   }
   return out;
+}
+
+// One full decode, as the page needs it: optional period detection, the depth
+// sweep, then a polish at the current smoothing. Shared by decode-worker.js and
+// the page's same-thread fallback. onProgress(stage, frac) reports overall 0..1.
+export function decodeJob(job, onProgress) {
+  var data = job.data, w = job.w, h = job.h, period = job.period, confidence = null;
+  var report = onProgress || function () {};
+  var decodeFrom = 0;
+  if (job.autoPeriod) {
+    var dp = detectPeriod(data, w, h, function (f) { report("Reading the pattern", f * 0.3); });
+    period = dp.period; confidence = dp.confidence; decodeFrom = 0.3;
+  }
+  var res = decodeDepth(data, w, h, period, function (f) {
+    report("Measuring pattern spacing", decodeFrom + f * (0.92 - decodeFrom));
+  });
+  if (!res) return { period: period, confidence: confidence, depth: null };
+  report("Smoothing", 0.95);
+  var polished = polish(res.depth, res.dw, res.dh, job.passes | 0);
+  report("Done", 1);
+  return { period: period, confidence: confidence, depth: res.depth, shift: res.shift,
+           dw: res.dw, dh: res.dh, passes: job.passes | 0, polished: polished };
 }

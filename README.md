@@ -60,6 +60,11 @@ The decode pipeline lives in `decoder.js` as a pure, DOM-free module: period det
 and a relief colorizer. `index.html` imports it, so the maths has one home and can be
 tested on its own.
 
+`index.html` runs the decode in `decode-worker.js`, a module Web Worker, so the page stays
+responsive and shows real progress while it works. Moving the period slider mid-decode
+cancels the stale job and starts the new one. Browsers without module workers fall back to
+decoding on the main thread.
+
 `npm test` runs its unit tests (Node ≥ 18, no dependencies).
 
 ## Live camera version
